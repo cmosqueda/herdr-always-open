@@ -34,4 +34,4 @@ A restored program can stop at its own question, such as Codex offering an updat
 - **Antigravity:** best effort, from its folder-to-conversation map, resumed with `--conversation`.
 
 Two OpenCode or Codex panes in one folder can be swapped. Two Antigravity panes in one folder share one map entry, so only one resumes its conversation; the other starts fresh.
-OpenCode and Antigravity restore is covered by unit tests only; it has not been tried across a real reboot.
+One real reboot restored Claude Code and Antigravity sessions, and resumed Codex, which then waited at its own update prompt. OpenCode restore is covered by unit tests only.

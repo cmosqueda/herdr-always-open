@@ -4,7 +4,7 @@
 Same pane, same folder, and Claude Code and Codex reopen the *exact conversation*.
 
 Herdr already restores your layout after a restart, but its own FAQ says the catch: "If the machine reboots or herdr-core stops, the programs stop too. Their panes come back with a shell in the same folder, but Herdr doesn't restart an agent or resume its work in progress."
-This project closes that gap, the way an agent workspace like Orca keeps terminals across a shutdown.
+This project closes that gap. An agent workspace like Orca keeps agents running when you close the app; this brings them back after a reboot.
 
 ```
 before the reboot                      after the reboot (nothing typed by you)
@@ -19,11 +19,22 @@ before the reboot                      after the reboot (nothing typed by you)
 
 | You use | Go to |
 |---|---|
+| **Windows**, lighter and with more agents (needs Go) | **[go/README.md](go/README.md)** |
 | **Windows**, Herdr desktop app / herdr-core (`hc`) | this page (`herdr-always-open.ps1`) |
 | **Linux** (and, untested, macOS) | **[linux/README.md](linux/README.md)**: Python 3 + systemd, same behaviour |
 | **Herdr terminal UI** (`herdr`), any OS | [`tui/`](tui/), see [the TUI section](#the-herdr-terminal-ui-herdr) |
 
 > **Status (Windows edition).** Tested on Windows 11, Windows PowerShell 5.1, herdr-core 0.1.23. 52 automated tests pass, and capture and restart were verified against a live core. One real reboot has also been observed with it running (see [What was verified](#what-was-verified)). Do the [first-reboot check](#first-reboot-check) once on your own machine.
+
+## Go edition (Windows)
+
+The same tool rewritten in Go: about 19 MB of private memory on the author's machine instead of about 67 MB, longer intervals, fewer `hc` calls, and OpenCode and Antigravity on top of Claude Code and Codex. It needs Go 1.27 or newer.
+
+```powershell
+powershell -ExecutionPolicy Bypass -File go\install.ps1
+```
+
+Details and limits are in [go/README.md](go/README.md). The rest of this page describes the PowerShell edition.
 
 ## How it works, in four lines
 
