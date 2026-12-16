@@ -26,7 +26,12 @@ import time
 from pathlib import Path
 
 DEFAULTS = {
-    "interval_seconds": 15,          # how often every pane is inspected and saved
+    "interval_seconds": 10,          # how often panes with a saved program (and panes showing an agent) are inspected
+    # How often an idle pane with nothing saved is inspected. A new plain program (a dev server) is
+    # noticed within this long; a new Claude/Codex pane is noticed within one pass.
+    "idle_check_seconds": 30,
+    # state.json is only rewritten when something meaningful changed, plus at least this often.
+    "save_heartbeat_seconds": 300,
     "settle_seconds": 5,             # wait after a pane's shell is recreated before typing
     "ready_timeout_seconds": 25,     # wait this long for a prompt, then type anyway
     "clear_grace_seconds": 45,       # a vanished program is kept this long (shutdown race)
@@ -176,7 +181,8 @@ class Hc:
         except ValueError:
             return False
 
-    def list_terminals(self):
+    def list_panes(self):
+        """The cheap call: one row per live pane (address, agent, cwd, state). No pid or created_ms."""
         ok, out = self._run(["ls", "--json"], 15)
         if not ok:
             return None
@@ -185,18 +191,16 @@ class Hc:
         except ValueError:
             return None
         items = j.get("terminals", []) if isinstance(j, dict) else j
-        terms = []
-        for it in items:
-            if it.get("state") != "live":
-                continue
-            ok, out = self._run(["get", str(it["address"]), "--json"], 15)
-            if not ok:
-                continue
-            try:
-                terms.append(json.loads(out))
-            except ValueError:
-                pass
-        return terms
+        return [it for it in items if it.get("state") == "live"]
+
+    def get_pane(self, addr):
+        ok, out = self._run(["get", str(addr), "--json"], 15)
+        if not ok:
+            return None
+        try:
+            return json.loads(out)
+        except ValueError:
+            return None
 
     def read_screen(self, addr):
         ok, out = self._run(["read", addr, "--lines", "0"], 10)
@@ -237,12 +241,53 @@ def save_state(state):
     fd, tmp = tempfile.mkstemp(dir=str(p.parent), prefix="state.", suffix=".tmp")
     with os.fdopen(fd, "w", encoding="utf-8") as fh:
         json.dump(state, fh, indent=1)
-    os.chmod(tmp, 0o600)   # command lines may be sensitive
+        fh.flush()
+        os.fsync(fh.fileno())   # force the bytes onto the disk BEFORE the rename, so a power cut cannot leave a renamed-but-empty file
+    os.chmod(tmp, 0o600)        # command lines may be sensitive
     if p.exists():
         bak = Path(str(p) + ".bak")
         if not bak.exists() or time.time() - bak.stat().st_mtime >= 300:
             shutil.copy2(p, bak)
     os.replace(tmp, p)
+    if os.name == "posix":      # make the rename itself durable
+        try:
+            dfd = os.open(str(p.parent), os.O_RDONLY)
+            try:
+                os.fsync(dfd)
+            finally:
+                os.close(dfd)
+        except OSError:
+            pass
+
+
+def fingerprint(state):
+    """What would be lost if the daemon died now. Volatile bookkeeping (last_seen, last_full, updated)
+    is left out on purpose, so a quiet system does not rewrite the file every pass."""
+    parts = []
+    for k in sorted(state["terminals"]):
+        e = state["terminals"][k]
+        p = e.get("program")
+        row = [k, e.get("shell_pid"), e.get("pending"), e.get("pending_since"), e.get("idle_since"), e.get("missing_since")]
+        if p:
+            row += [p.get("sig"), p.get("since"), p.get("session_id"), p.get("session_name"), p.get("long_lived"), p.get("cwd"), e.get("cwd")]
+        parts.append("|".join(str(x) for x in row))
+    return "\n".join(parts)
+
+
+_last_fp = None
+_last_save_at = 0
+
+
+def save_state_if_changed(state, cfg):
+    """Write only when something meaningful changed, plus a heartbeat so `updated` still shows the daemon is alive."""
+    global _last_fp, _last_save_at
+    fp = fingerprint(state)
+    t = now()
+    if fp == _last_fp and t - _last_save_at < cfg["save_heartbeat_seconds"]:
+        return False
+    save_state(state)
+    _last_fp, _last_save_at = fp, t
+    return True
 
 
 # ------------------------------------------------------------------ recognising programs
@@ -378,6 +423,9 @@ def get_program(term, prev, claimed, cfg, t):
     since = int(prev["since"]) if prev and prev.get("sig") == sig and prev.get("since") else t
     prog = {"kind": kind, "exe": argv[0], "pre": pre, "argv": argv, "cwd": cwd, "sig": sig, "since": since,
             "last_seen": t, "session_id": None, "session_name": None}
+    # Persisted instead of relying on last_seen (which is no longer written every pass).
+    prog["long_lived"] = bool((prev and prev.get("sig") == sig and prev.get("long_lived"))
+                              or (t - since) >= int(cfg["generic"]["min_uptime_seconds"]))
 
     if kind == "claude":
         if not cfg["claude"]["enabled"]:
@@ -528,18 +576,57 @@ def revive(hc, addr, entry, shell_exe, cfg, dry_run):
     return "failed"
 
 
+IDLE_NAMES = {"powershell", "pwsh", "cmd", "bash", "zsh", "fish", "sh", "dash", "ksh", "nu"}
+
+
+def idle_agent(agent):
+    """`hc ls` only names programs Herdr recognises as agents (claude-code, codex, ...); a plain
+    `npm run dev` still shows as the shell. So this is a hint for how often to look, never proof."""
+    if not agent:
+        return False
+    name = leaf(str(agent)).lstrip("-")
+    if name.endswith(".exe"):
+        name = name[:-4]
+    return name in IDLE_NAMES
+
+
 def tick(state, cfg, hc, dry_run=False, force=False, only=None):
     t = now()
     actions = []
-    terms = hc.list_terminals()
-    if terms is None:
+    rows = hc.list_panes()
+    if rows is None:
         log("WARN", "could not list terminals; skipping this pass")
         return actions
+
+    # address -> newest entry key (the cheap list call carries no created_ms)
+    by_addr = {}
+    for k, e in state["terminals"].items():
+        a = e["address"]
+        if a not in by_addr or int(e.get("created_ms") or 0) > int(state["terminals"][by_addr[a]].get("created_ms") or 0):
+            by_addr[a] = k
+    can_skip = not (force or cfg["ensure_keep"])
+
     claimed, seen = {}, set()
-    for g in terms:
+    for row in rows:
+        addr = str(row["address"])
         try:
-            addr = str(g["address"])
             if addr in cfg["exclude_addresses"] or (only and addr not in only):
+                continue
+
+            # Cheap path: an idle pane with nothing saved is only inspected every idle_check_seconds.
+            # Panes with a saved program, a pending restart, or an agent showing are inspected every pass.
+            if can_skip and addr in by_addr:
+                e0 = state["terminals"][by_addr[addr]]
+                if (not e0.get("program") and not e0.get("pending") and e0.get("last_full")
+                        and t - int(e0["last_full"]) < cfg["idle_check_seconds"] and idle_agent(row.get("agent"))):
+                    seen.add(by_addr[addr])
+                    e0["missing_since"] = None
+                    continue
+
+            g = hc.get_pane(addr)
+            if g is None:
+                if addr in by_addr:
+                    seen.add(by_addr[addr])   # a failed call is not a vanished pane
                 continue
             key = f"{addr}@{g.get('created_ms')}"
             seen.add(key)
@@ -555,10 +642,11 @@ def tick(state, cfg, hc, dry_run=False, force=False, only=None):
             if not entry:
                 entry = {"address": addr, "created_ms": g.get("created_ms"), "shell_pid": shell_pid, "shell_seen_at": t,
                          "cwd": str(g.get("cwd") or ""), "program": None, "idle_since": None, "pending": False,
-                         "pending_since": None, "missing_since": None}
+                         "pending_since": None, "missing_since": None, "last_full": t}
                 state["terminals"][key] = entry
             entry["missing_since"] = None
             entry["address"] = addr
+            entry["last_full"] = t
             cwd_now = str((g.get("foreground") or {}).get("cwd") or g.get("cwd") or "")
             if cwd_now:
                 entry["cwd"] = cwd_now
@@ -592,7 +680,9 @@ def tick(state, cfg, hc, dry_run=False, force=False, only=None):
                     p = entry["program"]
                     long_enough = True
                     if p["kind"] == "generic":
-                        long_enough = (int(p["last_seen"]) - int(p["since"])) >= cfg["generic"]["min_uptime_seconds"]
+                        # long_lived is new; older state files fall back to last_seen - since
+                        long_enough = bool(p.get("long_lived")) or \
+                            (int(p.get("last_seen") or 0) - int(p.get("since") or 0)) >= cfg["generic"]["min_uptime_seconds"]
                     if not long_enough:
                         entry["pending"] = False
                         log("INFO", f"{addr} : {display(p)} ran too briefly to be restarted")
@@ -615,7 +705,7 @@ def tick(state, cfg, hc, dry_run=False, force=False, only=None):
                     log("INFO", f"{addr} : {display(entry['program'])} has ended, forgotten")
                     entry["program"], entry["idle_since"] = None, None
         except Exception as e:  # one bad pane must not stop the others
-            log("ERROR", f"{g.get('address')} : {e!r}")
+            log("ERROR", f"{addr} : {e!r}")
 
     for key in list(state["terminals"]):
         if key in seen:
@@ -674,7 +764,7 @@ def run_daemon():
             announced = False
             try:
                 tick(state, cfg, hc)
-                save_state(state)
+                save_state_if_changed(state, cfg)
             except Exception as e:
                 log("ERROR", f"pass failed: {e!r}")
             time.sleep(max(3, int(cfg["interval_seconds"])))

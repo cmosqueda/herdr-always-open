@@ -21,12 +21,31 @@ import herdr_always_open as hao  # noqa: E402
 
 class FakeHc:
     def __init__(self):
-        self.terms, self.sent = [], []
+        self.terms, self.sent, self.get_calls = [], [], []
         self.screen = "user@host:~/proj$ "
         self.send_ok = True
+        self.get_fails = False
 
     def server_running(self): return True
-    def list_terminals(self): return self.terms
+
+    def list_panes(self):
+        # Like the real `hc ls`: it names Herdr-recognised agents (claude-code) but shows a plain
+        # program such as `npm run dev` as the shell. terms = None means the call failed.
+        if self.terms is None:
+            return None
+        rows = []
+        for t in self.terms:
+            fg = t["foreground"]
+            is_claude = fg["pid"] != t["pid"] and os.path.basename(fg["argv"][0]).startswith("claude")
+            rows.append({"address": t["address"], "state": "live", "agent": "claude-code" if is_claude else "bash"})
+        return rows
+
+    def get_pane(self, addr):
+        self.get_calls.append(addr)
+        if self.get_fails:
+            return None
+        return next((t for t in self.terms if t["address"] == addr), None)
+
     def read_screen(self, addr): return self.screen
 
     def send(self, addr, text):
@@ -345,6 +364,124 @@ class Sessions(Base):
         self.assertTrue(time.time() - 3600 < s <= time.time())
 
 
+class CostControl(Base):
+    NPM = ["/usr/bin/node", "/usr/lib/node_modules/npm/bin/npm-cli.js", "run", "dev"]
+
+    def test_idle_panes_are_inspected_less_often(self):
+        state = {"version": 1, "terminals": {}}
+        self.claude_session(513, "sid-cost")
+        self.hc.terms = [term("i1", 11, 11), term("i2", 12, 12), term("i3", 13, 513, ["/x/claude", "--resume"])]
+        self.tick(state)
+        self.assertEqual(self.hc.get_calls, ["i1", "i2", "i3"], "first pass inspects every pane")
+        self.hc.get_calls.clear()
+        self.advance(10)
+        self.tick(state)
+        self.assertEqual(self.hc.get_calls, ["i3"], "then only the pane with a saved program")
+        self.advance(25)
+        self.hc.get_calls.clear()
+        self.tick(state)
+        self.assertEqual(sorted(self.hc.get_calls), ["i1", "i2", "i3"], "idle panes are re-inspected after idle_check_seconds")
+
+    def test_plain_program_in_idle_pane_is_found_on_the_slow_cycle_and_agents_immediately(self):
+        state = {"version": 1, "terminals": {}}
+        self.hc.terms = [term("i1", 11, 11), term("i2", 12, 12)]
+        self.tick(state)
+        self.advance(10)
+        self.hc.terms = [term("i1", 11, 611, self.NPM), term("i2", 12, 12)]    # dev server starts in i1: `hc ls` cannot see it
+        self.tick(state)
+        self.assertIsNone(state["terminals"]["i1@1000"]["program"], "documented latency: not seen before idle_check_seconds")
+        self.advance(10)
+        self.claude_session(712, "sid-new")
+        self.hc.terms = [term("i1", 11, 611, self.NPM), term("i2", 12, 712, ["/x/claude", "--resume"])]
+        self.tick(state)
+        self.assertEqual(state["terminals"]["i2@1000"]["program"]["session_id"], "sid-new", "an agent pane is picked up on the next pass")
+        self.advance(15)
+        self.tick(state)
+        self.assertIsNotNone(state["terminals"]["i1@1000"]["program"], "the dev server is found once idle_check_seconds has passed")
+
+    def test_failed_get_does_not_prune_a_pane(self):
+        state = {"version": 1, "terminals": {}}
+        self.hc.terms = [term("j1", 21, 21)]
+        self.tick(state)
+        self.hc.get_fails = True
+        self.advance(2000)
+        self.tick(state)
+        self.assertEqual(len(state["terminals"]), 1)
+
+    def test_long_lived_flag_is_persisted(self):
+        state = {"version": 1, "terminals": {}}
+        self.hc.terms = [term("k1", 31, 32, self.NPM)]
+        self.tick(state)
+        self.assertFalse(state["terminals"]["k1@1000"]["program"]["long_lived"])
+        self.advance(25)
+        self.tick(state)
+        self.assertTrue(state["terminals"]["k1@1000"]["program"]["long_lived"])
+
+
+class DurableSaves(Base):
+    def state(self):
+        return {"version": 1, "terminals": {"x@1": {"address": "x", "created_ms": 1, "shell_pid": 5, "pending": False, "pending_since": None,
+                "idle_since": None, "missing_since": None, "cwd": "/p",
+                "program": {"kind": "generic", "sig": "s", "since": 100, "last_seen": 120, "session_id": None, "session_name": None,
+                            "long_lived": True, "cwd": "/p", "exe": "a", "argv": ["a"]}}}}
+
+    def setUp(self):
+        super().setUp()
+        hao._last_fp, hao._last_save_at = None, 0
+
+    def test_quiet_system_does_not_rewrite_the_file(self):
+        st = self.state()
+        self.assertTrue(hao.save_state_if_changed(st, self.cfg), "first save writes")
+        self.advance(10)
+        st["terminals"]["x@1"]["program"]["last_seen"] = 999999
+        st["terminals"]["x@1"]["last_full"] = 999999
+        self.assertFalse(hao.save_state_if_changed(st, self.cfg), "volatile bookkeeping alone does not write")
+        st["terminals"]["x@1"]["program"]["session_id"] = "changed"
+        self.assertTrue(hao.save_state_if_changed(st, self.cfg), "a real change writes")
+        self.assertFalse(hao.save_state_if_changed(st, self.cfg), "nothing changed: no write")
+        self.advance(301)
+        self.assertTrue(hao.save_state_if_changed(st, self.cfg), "the heartbeat still writes now and then")
+
+    def test_bytes_are_flushed_to_disk_before_the_rename(self):
+        calls = []
+        real_fsync, real_replace = os.fsync, os.replace
+        order = []
+        os.fsync = lambda fd: (order.append("fsync"), real_fsync(fd))[1]
+        os.replace = lambda a, b: (order.append("replace"), real_replace(a, b))[1]
+        try:
+            hao.save_state(self.state())
+        finally:
+            os.fsync, os.replace = real_fsync, real_replace
+        self.assertIn("fsync", order)
+        self.assertLess(order.index("fsync"), order.index("replace"), "fsync must come before the rename")
+        self.assertEqual(list(Path(hao.state_path()).parent.glob("state.*.tmp")), [], "no temp file left behind")
+
+    def test_empty_or_truncated_state_falls_back_to_the_backup(self):
+        st = self.state()
+        hao.save_state(st)
+        hao.save_state(st)                                # creates state.json.bak
+        p = hao.state_path()
+        p.write_text("")
+        self.assertIn("x@1", hao.load_state()["terminals"], "empty main (power cut after rename)")
+        p.write_text('{ "version": 1, "terminals": { "x@1": { "addr')
+        self.assertIn("x@1", hao.load_state()["terminals"], "truncated main")
+
+
+class OldState(Base):
+    def test_state_written_by_the_previous_version_still_restores(self):
+        node = sys.executable   # any exe that exists
+        npm = [node, "/usr/lib/node_modules/npm/bin/npm-cli.js", "run", "dev"]
+        old = {"version": 1, "terminals": {"o1@1000": {"address": "o1", "created_ms": 1000, "shell_pid": 1, "shell_seen_at": 1, "cwd": "/web",
+               "idle_since": None, "pending": False, "pending_since": None, "missing_since": None,   # no last_full
+               "program": {"kind": "generic", "exe": node, "argv": npm, "cwd": "/web", "sig": "x", "since": 1000, "last_seen": 1100,
+                           "session_id": None, "session_name": None}}}}                                # no long_lived
+        self.hc.terms = [term("o1", 2, 2, None, "/web")]
+        hao.tick(old, self.cfg, self.hc)
+        self.advance(6)
+        hao.tick(old, self.cfg, self.hc)
+        self.assertEqual(len(self.hc.sent), 1)
+
+
 class Config(Base):
     def test_default_json_matches_code(self):
         f = HERE.parent / "config.default.json"
@@ -363,7 +500,7 @@ class Config(Base):
         d = Path(os.environ["HERDR_AO_HOME"])
         d.mkdir(parents=True, exist_ok=True)
         (d / "config.json").write_text("{ oops")
-        self.assertEqual(hao.load_config()["interval_seconds"], 15)
+        self.assertEqual(hao.load_config()["interval_seconds"], 10)
 
 
 if __name__ == "__main__":

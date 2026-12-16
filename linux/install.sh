@@ -85,8 +85,10 @@ fi
 if [ "$use_systemd" = 1 ]; then
   run systemctl --user daemon-reload
   if [ "$START" = 1 ]; then
-    step "enable and start the service"
-    run systemctl --user enable --now herdr-always-open.service
+    step "enable and (re)start the service"
+    run systemctl --user enable herdr-always-open.service
+    # restart, not "enable --now": an upgrade must replace the daemon that is already running
+    run systemctl --user restart herdr-always-open.service
   else
     step "enable the service (not started)"
     run systemctl --user enable herdr-always-open.service

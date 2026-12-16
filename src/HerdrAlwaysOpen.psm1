@@ -21,8 +21,13 @@ function Get-HaoHome {
 
 function Get-HaoDefaultConfig {
     return @{
-        # How often the daemon looks at every pane.
-        interval_seconds       = 15
+        # How often panes with a saved program (and panes showing an agent) are inspected.
+        interval_seconds       = 10
+        # How often an idle pane with nothing saved is inspected. A new plain program (a dev
+        # server) is noticed within this long; a new Claude/Codex pane is noticed within one pass.
+        idle_check_seconds     = 30
+        # state.json is only rewritten when something meaningful changed, plus at least this often.
+        save_heartbeat_seconds = 300
         # After a pane's shell is recreated, wait this long before typing into it.
         settle_seconds         = 5
         # Wait this long for a prompt before typing anyway.
@@ -213,19 +218,21 @@ function Get-HaoBackend {
             if (-not $r.ok) { return $false }
             try { return [bool](($r.out | ConvertFrom-Json).pid) } catch { return $false }
         }
-        ListTerminals = {
+        ListPanes = {
+            # The cheap call: one row per pane (address, agent, cwd, state). No pid or created_ms.
             $r = Invoke-HaoProcess $script:HcExe @('ls', '--json') 15000
             if (-not $r.ok) { return $null }
-            $j = $r.out | ConvertFrom-Json
+            try { $j = $r.out | ConvertFrom-Json } catch { return $null }
             $items = if ($j.PSObject.Properties['terminals']) { $j.terminals } else { $j }
             $out = @()
-            foreach ($it in @($items)) {
-                if ($it.state -ne 'live') { continue }
-                $g = Invoke-HaoProcess $script:HcExe @('get', [string]$it.address, '--json') 15000
-                if (-not $g.ok) { continue }
-                try { $out += , ($g.out | ConvertFrom-Json) } catch { }
-            }
+            foreach ($it in @($items)) { if ($it.state -eq 'live') { $out += , $it } }
             return , $out
+        }
+        GetPane = {
+            param($addr)
+            $g = Invoke-HaoProcess $script:HcExe @('get', [string]$addr, '--json') 15000
+            if (-not $g.ok) { return $null }
+            try { return ($g.out | ConvertFrom-Json) } catch { return $null }
         }
         ReadScreen = {
             param($addr)
@@ -274,16 +281,51 @@ function Save-HaoState {
     if (-not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Force -Path $dir | Out-Null }
     $State.updated = [DateTime]::UtcNow.ToString('o')
     $json = $State | ConvertTo-Json -Depth 10
+    $bytes = (New-Object System.Text.UTF8Encoding($false)).GetBytes($json)
     $tmp = "$path.tmp"
-    [System.IO.File]::WriteAllText($tmp, $json, (New-Object System.Text.UTF8Encoding($false)))
+    # Write, then force the bytes onto the physical disk (not just the OS cache) BEFORE the rename,
+    # so a power cut can never leave a renamed-but-empty file.
+    $fs = New-Object System.IO.FileStream($tmp, [System.IO.FileMode]::Create, [System.IO.FileAccess]::Write, [System.IO.FileShare]::None)
+    try { $fs.Write($bytes, 0, $bytes.Length); $fs.Flush($true) } finally { $fs.Dispose() }
     if (Test-Path -LiteralPath $path) {
         # Keep the previous good copy; one backup per 5 minutes is enough.
         $bak = "$path.bak"
         if (-not (Test-Path -LiteralPath $bak) -or ((Get-Date) - (Get-Item -LiteralPath $bak).LastWriteTime).TotalMinutes -ge 5) {
             Copy-Item -LiteralPath $path -Destination $bak -Force
         }
+        [System.IO.File]::Replace($tmp, $path, [NullString]::Value)   # atomic swap, no .NET backup file ([NullString]: a plain $null becomes "")
+    } else {
+        [System.IO.File]::Move($tmp, $path)
     }
-    Move-Item -LiteralPath $tmp -Destination $path -Force
+}
+
+# What would be lost if the daemon died now. Volatile bookkeeping (last_seen, last_full, updated)
+# is left out on purpose, so a quiet system does not rewrite the file every pass.
+function Get-HaoFingerprint {
+    param([hashtable]$State)
+    $sb = New-Object System.Text.StringBuilder
+    foreach ($k in ($State.terminals.Keys | Sort-Object)) {
+        $e = $State.terminals[$k]; $p = $e.program
+        [void]$sb.Append("$k|$($e.shell_pid)|$($e.pending)|$($e.pending_since)|$($e.idle_since)|$($e.missing_since)|")
+        if ($p) { [void]$sb.Append("$($p.sig)|$($p.since)|$($p.session_id)|$($p.session_name)|$($p.long_lived)|$($p.cwd)|$($e.cwd)") }
+        [void]$sb.Append("`n")
+    }
+    return $sb.ToString()
+}
+
+$script:LastFingerprint = $null
+$script:LastSaveAt = 0
+
+# Writes only when something meaningful changed, plus a heartbeat so `updated` still shows the daemon is alive.
+function Save-HaoStateIfChanged {
+    param([hashtable]$State, [hashtable]$Cfg)
+    $fp = Get-HaoFingerprint $State
+    $now = Get-HaoNow
+    if ($fp -eq $script:LastFingerprint -and ($now - $script:LastSaveAt) -lt $Cfg.save_heartbeat_seconds) { return $false }
+    Save-HaoState $State
+    $script:LastFingerprint = $fp
+    $script:LastSaveAt = $now
+    return $true
 }
 
 # ---------------------------------------------------------------- recognising programs
@@ -376,6 +418,8 @@ function Get-HaoProgram {
         kind = $kind; exe = $argv[0]; argv = $argv; cwd = $cwd; sig = $sig
         since = $since; last_seen = $Now; session_id = $null; session_name = $null
     }
+    # Persisted instead of relying on last_seen (which is no longer written every pass).
+    $prog.long_lived = [bool](($Prev -and $Prev.sig -eq $sig -and $Prev.long_lived) -or (($Now - $since) -ge [int]$Cfg.generic.min_uptime_seconds))
 
     switch ($kind) {
         'claude' {
@@ -535,6 +579,16 @@ function Invoke-HaoRevive {
     return 'failed'
 }
 
+# A pane is "idle" when herdr-core reports one of these as its program. NOTE: `hc ls` only names
+# programs Herdr recognises as agents (claude-code, codex, ...); a plain `npm run dev` still
+# shows as the shell. So this is a hint for *how often to look*, never proof that nothing runs.
+function Test-HaoIdleAgent {
+    param($Agent)
+    if (-not $Agent) { return $false }
+    $l = (Get-HaoLeaf ([string]$Agent)).TrimStart('-') -replace '\.exe$', ''
+    return (@('powershell', 'pwsh', 'cmd', 'bash', 'zsh', 'fish', 'sh', 'nu') -contains $l)
+}
+
 # One pass over every pane. Returns the list of actions taken. Mutates $State.
 function Invoke-HaoTick {
     param([hashtable]$State, [hashtable]$Cfg, [switch]$DryRun, [switch]$ForceRevive, [string[]]$OnlyAddress)
@@ -542,16 +596,42 @@ function Invoke-HaoTick {
     $now = Get-HaoNow
     $actions = @()
 
-    $terms = & $backend.ListTerminals
-    if ($null -eq $terms) { Write-HaoLog 'WARN' 'could not list terminals; skipping this pass'; return $actions }
+    $rows = & $backend.ListPanes
+    if ($null -eq $rows) { Write-HaoLog 'WARN' 'could not list terminals; skipping this pass'; return $actions }
+
+    # address -> newest entry key (the cheap list call carries no created_ms)
+    $byAddr = @{}
+    foreach ($k in $State.terminals.Keys) {
+        $a = $State.terminals[$k].address
+        if (-not $byAddr.ContainsKey($a) -or [long]$State.terminals[$k].created_ms -gt [long]$State.terminals[$byAddr[$a]].created_ms) { $byAddr[$a] = $k }
+    }
+    $canSkip = -not ($ForceRevive -or $Cfg.ensure_keep)
 
     $claimed = @{}
     $seenKeys = @{}
-    foreach ($g in @($terms)) {
+    foreach ($row in @($rows)) {
+        $addr = [string]$row.address
         try {
-            $addr = [string]$g.address
             if ($Cfg.exclude_addresses -contains $addr) { continue }
             if ($OnlyAddress -and ($OnlyAddress -notcontains $addr)) { continue }
+
+            # Cheap path: an idle pane with nothing saved is only inspected every idle_check_seconds.
+            # Panes with a saved program, a pending restart, or an agent showing are inspected every pass.
+            if ($canSkip -and $byAddr.ContainsKey($addr)) {
+                $e0 = $State.terminals[$byAddr[$addr]]
+                if (-not $e0.program -and -not $e0.pending -and $e0.last_full -and
+                    (($now - [long]$e0.last_full) -lt $Cfg.idle_check_seconds) -and (Test-HaoIdleAgent $row.agent)) {
+                    $seenKeys[$byAddr[$addr]] = $true
+                    $e0.missing_since = $null
+                    continue
+                }
+            }
+
+            $g = & $backend.GetPane $addr
+            if ($null -eq $g) {
+                if ($byAddr.ContainsKey($addr)) { $seenKeys[$byAddr[$addr]] = $true }   # a failed call is not a vanished pane
+                continue
+            }
             $key = "$addr@$($g.created_ms)"
             $seenKeys[$key] = $true
             $shellPid = [int]$g.pid
@@ -564,11 +644,12 @@ function Invoke-HaoTick {
             $entry = $State.terminals[$key]
             if (-not $entry) {
                 $entry = @{ address = $addr; created_ms = $g.created_ms; shell_pid = $shellPid; shell_seen_at = $now
-                            cwd = [string]$g.cwd; program = $null; idle_since = $null; pending = $false; pending_since = $null; missing_since = $null }
+                            cwd = [string]$g.cwd; program = $null; idle_since = $null; pending = $false; pending_since = $null; missing_since = $null; last_full = $now }
                 $State.terminals[$key] = $entry
             }
             $entry.missing_since = $null
             $entry.address = $addr
+            $entry.last_full = $now
             $cwdNow = if ($g.foreground -and $g.foreground.cwd) { [string]$g.foreground.cwd } else { [string]$g.cwd }
             if ($cwdNow) { $entry.cwd = $cwdNow }
 
@@ -604,7 +685,8 @@ function Invoke-HaoTick {
                     if ($ready -and $age -lt ($Cfg.settle_seconds + $Cfg.ready_timeout_seconds)) { $ready = Test-HaoShellReady $backend $addr }
                     $upLong = $true
                     if ($entry.program.kind -eq 'generic') {
-                        $upLong = (([long]$entry.program.last_seen - [long]$entry.program.since) -ge $Cfg.generic.min_uptime_seconds)
+                        $p = $entry.program   # long_lived is new; older state files fall back to last_seen - since
+                        $upLong = [bool]$p.long_lived -or ((([long]$p.last_seen) - ([long]$p.since)) -ge $Cfg.generic.min_uptime_seconds)
                     }
                     if (-not $upLong) {
                         $entry.pending = $false
@@ -634,7 +716,7 @@ function Invoke-HaoTick {
                 }
             }
         } catch {
-            Write-HaoLog 'ERROR' "$($g.address) : $($_.Exception.Message)"
+            Write-HaoLog 'ERROR' "$addr : $($_.Exception.Message)"
         }
     }
 
@@ -681,7 +763,7 @@ function Start-HaoDaemon {
             $announced = $false
             try {
                 Invoke-HaoTick -State $state -Cfg $cfg | Out-Null
-                Save-HaoState $state
+                Save-HaoStateIfChanged -State $state -Cfg $cfg | Out-Null
             } catch { Write-HaoLog 'ERROR' "pass failed: $($_.Exception.Message)" }
             Start-Sleep -Seconds ([Math]::Max(3, [int]$cfg.interval_seconds))
         }
@@ -715,6 +797,6 @@ function Get-HaoStatusRows {
 }
 
 Export-ModuleMember -Function Get-HaoHome, Get-HaoDefaultConfig, Get-HaoConfig, Merge-HaoConfig, ConvertTo-HaoHashtable,
-    Write-HaoLog, Set-HaoLogToHost, Set-HaoBackend, Get-HaoState, Save-HaoState, Get-HaoStatePath,
+    Write-HaoLog, Set-HaoLogToHost, Set-HaoBackend, Get-HaoState, Save-HaoState, Save-HaoStateIfChanged, Get-HaoStatePath,
     Get-HaoProgram, Test-HaoGenericAllowed, New-HaoResumeLine, Convert-HaoAgentArgs, Get-HaoDisplay,
     Invoke-HaoTick, Start-HaoDaemon, Get-HaoStatusRows, ConvertTo-HaoArg, Get-HaoNow

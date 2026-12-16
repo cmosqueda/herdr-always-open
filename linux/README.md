@@ -11,7 +11,7 @@ This is the Linux (and, untested, macOS) edition of [herdr-always-open](../READM
 | Quoting into the pane | PowerShell / cmd | **POSIX** (`shlex`): bash, zsh, sh, dash, ksh, fish |
 | Process start time (Codex) | `Get-Process` | `/proc` (falls back to `ps`) |
 
-How it works in four lines: a daemon asks herdr-core (`hc get`) what runs in each pane every 15 s and saves it; for Claude it reads the exact session id from `~/.claude/sessions/<pid>.json`; after a reboot herdr-core brings each pane back as a fresh shell, the daemon notices the shell was recreated, waits for a prompt, and types the resume command into that same pane. Full design: [../docs/how-it-works.md](../docs/how-it-works.md).
+How it works in four lines: a daemon asks herdr-core (`hc ls`, then `hc get`) what runs in each pane (every 10 s for panes with something saved or an agent showing, every 30 s for idle ones) and saves it, only when it changed, flushed to disk with `fsync` before the rename; for Claude it reads the exact session id from `~/.claude/sessions/<pid>.json`; after a reboot herdr-core brings each pane back as a fresh shell, the daemon notices the shell was recreated, waits for a prompt, and types the resume command into that same pane. Full design: [../docs/how-it-works.md](../docs/how-it-works.md).
 
 ## What comes back
 
@@ -41,7 +41,7 @@ herdr-always-open status
 ```
 ```
 Pane  Folder                  Program                         State
-t2q   /home/u/my-app  claude 4a4607d1 "Fix login bug"  saved
+t2q   /home/u/my-app  claude 0a1b2c3d "Fix login bug"  saved
 t2w   /home/u/my-app  -                                idle
 ```
 
@@ -65,7 +65,7 @@ herdr-always-open config --defaults        # all defaults as JSON
 
 `~/.config/herdr-always-open/config.json`, a full copy of [`config.default.json`](config.default.json); delete the keys you do not change. Re-read every pass.
 
-Same keys as the [Windows table](../README.md#configuration), minus the Windows-only `start_app`/`herdr_app_path`. The ones you will actually touch: `interval_seconds`, `clear_grace_seconds`, `on_unknown_session` (`picker`/`skip`), `exclude_addresses`, `generic.allow` / `generic.deny` (regexes over the command line; **deny wins**), `claude.config_dir` / `codex.home` (needed if you set `CLAUDE_CONFIG_DIR` or `CODEX_HOME` in your shell rc, because a systemd service does not read it).
+Same keys as the [Windows table](../README.md#configuration), minus the Windows-only `start_app`/`herdr_app_path`. The ones you will actually touch: `interval_seconds`, `idle_check_seconds`, `save_heartbeat_seconds`, `clear_grace_seconds`, `on_unknown_session` (`picker`/`skip`), `exclude_addresses`, `generic.allow` / `generic.deny` (regexes over the command line; **deny wins**), `claude.config_dir` / `codex.home` (needed if you set `CLAUDE_CONFIG_DIR` or `CODEX_HOME` in your shell rc, because a systemd service does not read it).
 
 Paths follow XDG: config `~/.config/herdr-always-open/`, state and log `~/.local/state/herdr-always-open/` (`state.json` is mode `0600`: it holds command lines). Set `HERDR_AO_HOME` to keep everything in one folder.
 
@@ -85,7 +85,8 @@ Same as Windows: prompts are never replayed; plain programs need an allow-list m
 - **Codex session matching is a heuristic** (the newest rollout in the pane's folder written since the process started). Two Codex panes in one folder could swap.
 - **zsh and fish quoting is untested** (neither was installed on the test machine); bash, sh and dash were run for real. `shlex.quote` output is valid in all of them.
 - **macOS** may work (the code falls back to `ps` for process start time) but has no launchd job; run `herdr_always_open.py run` from a login item. Untested.
-- A forced power cut loses at most `interval_seconds`; a program you quit less than 45 s before shutting down is still restored.
+- A power cut cannot keep programs alive, only restore them. The snapshot is `fsync`ed (file, then directory) before the atomic rename, with a `.bak` fallback, so you lose at most `interval_seconds` of changes (`idle_check_seconds` for a plain dev server started in an idle pane; a new agent pane is picked up on the next pass). Not tested with a real power cut. A program you quit less than 45 s before shutting down is still restored.
+- Re-running `install.sh` upgrades in place: it restarts the service so the new code runs, and keeps your `config.json`.
 - If you have **no systemd user session** (some containers, WSL without systemd) the installer falls back to an XDG autostart entry, which needs a graphical login.
 
 ## What was verified
@@ -94,12 +95,12 @@ On WSL2 Ubuntu (Linux 6.6, Python 3.14, bash/sh/dash), no `hc` installed:
 
 | Check | Result |
 |---|---|
-| 30 tests (`python3 -m unittest discover -s linux/tests -v`): command lines, allow/deny, simulated reboot, shutdown race, retry, pruning, config, state file mode | pass |
+| 39 tests (`python3 -m unittest discover -s linux/tests -v`): command lines, allow/deny, simulated reboot, shutdown race, retry, pruning, config, state file mode, idle-pane skipping, quiet saves, `fsync` before rename, empty/truncated `state.json` fallback, state from the previous version | pass |
 | Generated lines executed in real `bash`, `sh`, `dash` with hostile folder names | pass, no injection |
 | Codex matching against real `/proc` start times | pass |
 | Real CLI and daemon against a fake `hc` executable: two `once` passes across a simulated reboot, daemon lock, SIGTERM exit 0, wait-for-hc | pass |
 | `install.sh` / `uninstall.sh` (dry run, files-only, re-install keeps config, `--purge` leaves nothing) | pass |
-| Real `systemctl --user enable --now` → active → uninstall stops it in 0.4 s | pass |
+| Real `systemctl --user`: install → active → install again (upgrade) → the daemon pid changed → uninstall leaves nothing | pass |
 | Against a real Linux `hc` · a real reboot · zsh / fish · macOS | **not run** |
 
 The same logic ran against a live Windows herdr-core with 34 panes; see the [Windows report](../README.md#what-was-verified).

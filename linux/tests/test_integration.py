@@ -24,6 +24,7 @@ if a[:2] == ["server", "status"]:
 elif a[0] == "ls":
     print(open(d + "/ls.json").read())
 elif a[0] == "get":
+    open(d + "/get.log", "a").write(a[1] + "\\n")
     print(open("%s/%s.json" % (d, a[1])).read())
 elif a[0] == "read":
     print(open(d + "/screen.txt").read())
@@ -54,7 +55,7 @@ class EndToEnd(unittest.TestCase):
                "claude": {"config_dir": str(Path(self.tmp, "claude"))}}
         (self.home / "config.json").write_text(json.dumps(cfg))
         self.env = dict(os.environ, HERDR_AO_HOME=str(self.home), FAKE_DIR=str(self.fake), PYTHONDONTWRITEBYTECODE="1")
-        (self.fake / "ls.json").write_text(json.dumps({"terminals": [{"address": "t1", "state": "live"}, {"address": "t2", "state": "live"}]}))
+        (self.fake / "ls.json").write_text(json.dumps({"terminals": [{"address": "t1", "state": "live", "agent": "claude-code"}, {"address": "t2", "state": "live", "agent": "bash"}]}))
         (self.fake / "screen.txt").write_text("user@host:~$ \n")
         self.set_panes(shell_pid=100, claude=True)
 
@@ -100,6 +101,14 @@ class EndToEnd(unittest.TestCase):
         # revive of an already-running pane types nothing more
         self.cli("once")
         self.assertEqual(len(self.sent()), 1)
+
+    def test_idle_pane_is_not_inspected_again_within_idle_check_seconds(self):
+        self.cli("once")
+        log = self.fake / "get.log"
+        self.assertEqual(sorted(log.read_text().split()), ["t1", "t2"], "first pass inspects both")
+        log.unlink()
+        self.cli("once")
+        self.assertEqual(log.read_text().split(), ["t1"], "second pass inspects only the pane with a saved program")
 
     def test_dry_run_changes_nothing(self):
         self.cli("once", "--dry-run")

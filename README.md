@@ -23,13 +23,13 @@ before the reboot                      after the reboot (nothing typed by you)
 | **Linux** (and, untested, macOS) | **[linux/README.md](linux/README.md)**: Python 3 + systemd, same behaviour |
 | **Herdr terminal UI** (`herdr`), any OS | [`tui/`](tui/), see [the TUI section](#the-herdr-terminal-ui-herdr) |
 
-> **Status (Windows edition).** Tested on Windows 11, Windows PowerShell 5.1, herdr-core 0.1.23. 37 automated tests pass, and capture and restart were verified against a live core (see [What was verified](#what-was-verified)). A full reboot is the one thing the author could not run from inside a session, so do the [first-reboot check](#first-reboot-check) once.
+> **Status (Windows edition).** Tested on Windows 11, Windows PowerShell 5.1, herdr-core 0.1.23. 52 automated tests pass, and capture and restart were verified against a live core. One real reboot has also been observed with it running (see [What was verified](#what-was-verified)). Do the [first-reboot check](#first-reboot-check) once on your own machine.
 
 ## How it works, in four lines
 
-1. A small background daemon looks at every pane every 15 s and asks herdr-core what is running there (`hc get`): the program, its arguments and its folder.
+1. A small background daemon asks herdr-core what is running in each pane (`hc ls`, then `hc get`): the program, its arguments and its folder. Panes that run something worth restoring are looked at every 10 s; idle panes with nothing saved every 30 s.
 2. For Claude Code it reads the exact session id from `~/.claude/sessions/<pid>.json`. For Codex it matches the session file in `~/.codex/sessions`. Dev servers are saved if they are on an allow-list.
-3. That snapshot lives in `%APPDATA%\herdr-always-open\state.json`, so it survives power loss. Worst case you lose the last 15 s.
+3. That snapshot lives in `%APPDATA%\herdr-always-open\state.json`. It is written only when something meaningful changed (plus a heartbeat every 5 min), flushed to the physical disk before it replaces the old file, with a backup copy to fall back on. Worst case after a power cut you lose the last 10 s of changes (30 s for a plain dev server started in an idle pane).
 4. After a reboot herdr-core brings each pane back as a fresh shell. The daemon sees the shell was recreated, waits for a prompt, and types the resume command into that same pane. Nothing is typed if something already runs there.
 
 Details and design reasoning: [docs/how-it-works.md](docs/how-it-works.md).
@@ -68,7 +68,7 @@ powershell -File "$env:LOCALAPPDATA\herdr-always-open\app\herdr-always-open.ps1"
 
 ```
 Pane Folder                          Program                        State
-t2q  E:\projects\my-app              claude 4a4607d1 "Fix login bug"  saved
+t2q  E:\projects\my-app              claude 0a1b2c3d "Fix login bug"  saved
 t2w  E:\projects\my-app              -                                idle
 ```
 
@@ -94,11 +94,13 @@ t2w  E:\projects\my-app              -                                idle
 
 ## Configuration
 
-`%APPDATA%\herdr-always-open\config.json` (a full copy of [`config.default.json`](config.default.json); you can delete any key you do not change). It is re-read every pass, so edits apply within 15 s.
+`%APPDATA%\herdr-always-open\config.json` (a full copy of [`config.default.json`](config.default.json); you can delete any key you do not change). It is re-read every pass, so edits apply within 10 s. Upgrading keeps your existing `config.json`, so new keys fall back to their defaults until you copy them in.
 
 | Key | Default | Meaning |
 |---|---|---|
-| `interval_seconds` | `15` | how often panes are inspected and saved |
+| `interval_seconds` | `10` | how often panes with a saved program, or showing an agent, are inspected |
+| `idle_check_seconds` | `30` | how often an idle pane with nothing saved is inspected (this is how fast a new plain dev server is noticed) |
+| `save_heartbeat_seconds` | `300` | `state.json` is rewritten only on a meaningful change, and at least this often |
 | `settle_seconds` | `5` | wait after a pane's shell is recreated before typing |
 | `clear_grace_seconds` | `45` | a program must be gone this long before it is forgotten (protects against the shutdown race, see below) |
 | `stagger_ms` | `1500` | pause between two restarts so 30 agents do not launch at once |
@@ -127,7 +129,8 @@ To restore another dev server, add a regex to `generic.allow`, for example `"\\b
 - **Codex session matching is a heuristic.** Codex has no per-process id file like Claude. The daemon picks the Codex session file in the same folder written since that process started. With two Codex panes in one folder it could swap them. Not exercised on a live Codex run by the author (none was open). `on_unknown_session` covers the fallback.
 - **Only panes that exist after the reboot are revived.** Herdr (not this tool) recreates the panes. If you closed a pane yourself it is gone from the snapshot after 30 minutes.
 - **PowerShell and cmd panes only.** Panes whose own shell is Git Bash or WSL get no typed command (it logs a warning rather than guess).
-- **A forced power cut loses at most `interval_seconds`** of changes (a program you started in the last 15 s).
+- **A sudden power cut cannot keep your programs alive, only restore them.** The processes die with the power; the snapshot of what ran does not, because it is flushed to disk before the old file is replaced and a backup copy is kept (an empty or truncated `state.json` falls back to it). You lose at most the last `interval_seconds` of changes, or `idle_check_seconds` for a plain dev server started in an idle pane. A new Claude/Codex pane is picked up on the next pass, because `hc ls` names agents. A plain program is invisible to `hc ls`, which is why idle panes get the slower cycle. Whether herdr-core itself brings the panes back cleanly after a power cut is Herdr's behaviour and was not tested here.
+- **A disk or SSD that lies about flushing** (some cheap drives and some virtual disks) can still lose the last write. That is outside what any program can fix.
 - **Quit-then-reboot inside 45 s:** a program you deliberately quit less than 45 s before shutting down is still restored.
 - **This page is the Windows edition.** Linux has its own, see [linux/README.md](linux/README.md).
 
@@ -152,16 +155,22 @@ On Windows 11, PowerShell 5.1, herdr-core 0.1.23 with 34 live panes:
 
 | Check | Result |
 |---|---|
-| 37 unit tests: command building, quoting, allow/deny, the full simulated-reboot flow, shutdown race, retry, pruning (`tests\Run-Tests.ps1`) | pass |
+| 52 unit tests: command building, quoting, allow/deny, the full simulated-reboot flow, shutdown race, retry, pruning, idle-pane skipping, quiet saves, empty/truncated `state.json` fallback, state written by the previous version (`tests\Run-Tests.ps1`) | pass |
+| Upgrade in place: the installer stopped the old daemon (pid changed) and kept `config.json` | pass |
+| **A real reboot, observed once:** the PC rebooted while the daemon was installed; after it, 4 Claude panes were restarted with `--resume <their own session id>` in the right panes, and no other pane was typed into | pass (one observation, one machine) |
 | Live capture: 4 Claude panes sharing one folder resolved to 4 different exact session ids | pass |
 | Live restart: a saved `npm run dev` was typed by `hc send` into a pane with a recreated shell, started in the right folder | pass |
 | Installer / uninstaller: task registered without admin, then removed cleanly | pass |
 | Daemon: runs, saves all panes, second instance refused | pass |
-| A real reboot | **not run** (cannot be done from inside a session) |
+| A power cut (as opposed to a clean reboot) | **not run** |
 | Live Codex capture | **not run** (no Codex pane was open) |
 | The `herdr` TUI scripts against a real install | **not run** |
 
 Run the tests yourself: `powershell -NoProfile -File tests\Run-Tests.ps1`
+
+### What it costs
+
+Measured on the author's machine (34 panes, 4 of them running Claude): the daemon uses about 1.2% of one core and 86 MB; the `hc` helper calls add about 1.3% of one core (a lower bound, because very short processes can be missed by sampling), so about 2.5% of one core in total, roughly 0.3% of an 8-core CPU. Before this change the same setup measured roughly 7-8% of one core, because every pane was inspected and the file rewritten every 15 s. `state.json` is no longer rewritten while nothing changes (one write per 5 minutes instead of every pass).
 
 ## Uninstall
 

@@ -31,6 +31,20 @@ $hc = Get-Command hc -ErrorAction SilentlyContinue | Select-Object -First 1
 if (-not $hc -and (Test-Path (Join-Path $env:LOCALAPPDATA 'Programs\herdr-core\hc.exe'))) { $hc = $true }
 if (-not $hc) { Write-Warning 'hc.exe (herdr-core) was not found. Install the Herdr app first, or set "hc_path" in config.json afterwards.' }
 
+# 0. upgrade: stop the running daemon first. The task ignores a second start while the old one runs,
+#    and the old process would keep running the old code.
+$script = Join-Path $InstallDir 'herdr-always-open.ps1'
+$running = @(Get-CimInstance Win32_Process -Filter "Name='powershell.exe'" -ErrorAction SilentlyContinue |
+    Where-Object { $_.CommandLine -and $_.CommandLine.Contains($script) -and $_.CommandLine -match '\srun\s*$' })
+if ($running.Count -gt 0) {
+    Step "stop the running daemon (upgrade): pid $(($running | ForEach-Object { $_.ProcessId }) -join ', ')"
+    if (-not $DryRun) {
+        Stop-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
+        foreach ($r in $running) { Stop-Process -Id $r.ProcessId -Force -ErrorAction SilentlyContinue }
+        Start-Sleep -Seconds 1
+    }
+}
+
 # 1. program files
 Step "copy program to $InstallDir"
 if (-not $DryRun) {
@@ -62,7 +76,6 @@ if ($StartApp -and (Test-Path -LiteralPath $cfgFile) -and -not $DryRun) {
 }
 
 # 3. start at logon
-$script = Join-Path $InstallDir 'herdr-always-open.ps1'
 $psArgs = "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$script`" run"
 $who = "$env:USERDOMAIN\$env:USERNAME"
 Step "register logon task '$TaskName' for $who"

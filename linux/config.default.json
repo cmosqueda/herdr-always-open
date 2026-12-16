@@ -1,5 +1,7 @@
 {
-  "interval_seconds": 15,
+  "interval_seconds": 10,
+  "idle_check_seconds": 30,
+  "save_heartbeat_seconds": 300,
   "settle_seconds": 5,
   "ready_timeout_seconds": 25,
   "clear_grace_seconds": 45,

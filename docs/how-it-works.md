@@ -28,8 +28,11 @@ That is enough to detect *what ran* and *that the shell was recreated*, with no 
 Key: `address@created_ms`. Entry: `shell_pid`, `cwd`, `program`, `idle_since`, `pending`.
 
 ```
-every pass (15 s)
-  read pane
+every pass (10 s)
+  hc ls                                 # one cheap call: every pane's address and agent
+  skip `hc get` for a pane only if: nothing saved, not pending, inspected < idle_check_seconds ago,
+                                    and `ls` shows just a shell
+  read pane                             # hc get
   program = foreground, unless it is the shell itself (idle) or not allowed to restart
 
   if shell pid != saved shell pid:            # reboot / core restart
@@ -52,7 +55,10 @@ The important property: while a pane is `pending`, the daemon never *learns* fro
 | Keep a vanished program for 45 s | Shutdown kills programs first, then the daemon. Without this the last snapshot would be "everything idle". |
 | Shell pid decides "recreated" | Works for reboots, core crashes and `hc server stop/start`, not only reboots. Boot-time comparison would miss the latter two. |
 | Allow-list + deny-list for plain programs | Replaying the command that happened to run at shutdown (`php artisan migrate:fresh`) would be destructive. Dev servers are what people expect back. |
-| `min_uptime_seconds` | A 3-second build that happened to be running at shutdown is not a service. |
+| `min_uptime_seconds` | A 3-second build that happened to be running at shutdown is not a service. Stored as a persisted `long_lived` flag, because `last_seen` is no longer written every pass. |
+| Idle panes are checked every 30 s, not 10 s | `hc ls` names only programs Herdr recognises as agents. A plain `npm run dev` still shows as the shell (checked against a live core), so a pane that looks idle cannot be trusted to be idle: it is re-read on a slower cycle instead of never. The cost is that a dev server started in an idle pane is noticed up to `idle_check_seconds` late. |
+| Write `state.json` only on change | A fingerprint ignores volatile fields (`last_seen`, `last_full`, `updated`). A quiet system writes once per `save_heartbeat_seconds`. |
+| Flush to disk before the rename | Writing to a temp file, `fsync`/`Flush(true)`, then an atomic replace means a power cut leaves either the old file or the new one, never an empty one. The previous copy is also kept as `state.json.bak`. |
 | Prompts are never replayed | `claude --resume <id>` already restores the conversation; replaying "fix the bug" would send it twice. |
 | Wait for a prompt, then type | PSReadLine can garble input pasted while the profile loads. |
 | Never start the core | Starting it from a hidden daemon could tie the core's lifetime to the daemon's. The Herdr app starts the core; the daemon waits. |

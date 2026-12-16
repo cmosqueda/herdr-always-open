@@ -1,15 +1,13 @@
 {
-    "hc_path":  "",
-    "on_unknown_session":  "picker",
-    "herdr_app_path":  "",
-    "stagger_ms":  1500,
     "ensure_keep":  false,
+    "idle_check_seconds":  30,
+    "revive_give_up_seconds":  600,
     "ready_timeout_seconds":  25,
-    "settle_seconds":  5,
-    "interval_seconds":  15,
-    "exclude_addresses":  [
-
-                          ],
+    "hc_path":  "",
+    "clear_grace_seconds":  45,
+    "herdr_app_path":  "",
+    "prune_after_seconds":  1800,
+    "on_unknown_session":  "picker",
     "codex":  {
                   "home":  "",
                   "keep_flags":  [
@@ -32,8 +30,7 @@
                                        ],
                   "enabled":  true
               },
-    "revive_give_up_seconds":  600,
-    "clear_grace_seconds":  45,
+    "save_heartbeat_seconds":  300,
     "claude":  {
                    "config_dir":  "",
                    "keep_flags":  [
@@ -51,6 +48,13 @@
                                         ],
                    "enabled":  true
                },
+    "stagger_ms":  1500,
+    "interval_seconds":  10,
+    "exclude_addresses":  [
+
+                          ],
+    "start_app":  false,
+    "settle_seconds":  5,
     "generic":  {
                     "min_uptime_seconds":  20,
                     "deny":  [
@@ -68,7 +72,5 @@
                                   "\\btail(\\.exe)?\\s+-[fF]\\b"
                               ],
                     "enabled":  true
-                },
-    "start_app":  false,
-    "prune_after_seconds":  1800
+                }
 }

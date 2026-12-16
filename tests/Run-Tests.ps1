@@ -29,12 +29,21 @@ function New-Cfg {
 # ---- fake hc ------------------------------------------------------------------
 $script:terms = @()
 $script:sent = New-Object System.Collections.ArrayList
+$script:getCalls = New-Object System.Collections.ArrayList
 $script:screen = 'PS E:\proj> '
 $script:sendOk = $true
 function Set-Fake {
     Set-HaoBackend -Now $script:clock -Backend @{
         ServerRunning = { $true }
-        ListTerminals = { , $script:terms }
+        # Like the real `hc ls`: it names Herdr-recognised agents (claude-code) but shows a plain
+        # program such as `npm run dev` as the shell. $null terms = the call failed.
+        ListPanes     = {
+            if ($null -eq $script:terms) { return $null }
+            , @($script:terms | ForEach-Object {
+                $agent = if ($_.foreground.pid -ne $_.pid -and $_.foreground.name -like 'claude*') { 'claude-code' } else { 'powershell.exe' }
+                [pscustomobject]@{ address = $_.address; state = 'live'; agent = $agent } })
+        }
+        GetPane       = { param($a) [void]$script:getCalls.Add($a); $script:terms | Where-Object { $_.address -eq $a } | Select-Object -First 1 }
         ReadScreen    = { param($a) $script:screen }
         Send          = { param($a, $t) [void]$script:sent.Add(@{ addr = $a; text = $t }); $script:sendOk }
         Keep          = { param($a) $true }
@@ -74,7 +83,8 @@ Assert ($null -eq (New-HaoResumeLine -Prog $prog -ShellExe 'bash.exe' -Cwd 'E:\x
 
 Write-Host 'generic allow / deny'
 $cfg = New-Cfg
-$npm = @('C:\Program Files\nodejs\node.exe', 'C:\Program Files\nodejs/node_modules/npm/bin/npm-cli.js', 'run', 'dev')
+$fakeExe = Join-Path $PSHOME 'powershell.exe'   # any exe that exists; only the arguments are matched
+$npm = @($fakeExe, 'C:\Program Files\nodejs/node_modules/npm/bin/npm-cli.js', 'run', 'dev')
 Assert (Test-HaoGenericAllowed -Argv $npm -Cfg $cfg) 'npm run dev is allowed'
 Assert (Test-HaoGenericAllowed -Argv @('php', 'artisan', 'serve', '--port=8080') -Cfg $cfg) 'php artisan serve is allowed'
 Assert (-not (Test-HaoGenericAllowed -Argv @('php', 'artisan', 'migrate:fresh') -Cfg $cfg)) 'php artisan migrate:fresh is refused'
@@ -128,7 +138,7 @@ Assert ($script:sent.Count -eq 2) 'restarted exactly the two panes that had prog
 $t1 = $script:sent | Where-Object { $_.addr -eq 't1' }
 $t3 = $script:sent | Where-Object { $_.addr -eq 't3' }
 Assert ($t1.text -like "*'--resume' '11111111-aaaa-bbbb-cccc-000000000001'") 't1 resumes the exact Claude session'
-Assert ($t3.text -like "Set-Location -LiteralPath 'E:\web'; & 'C:\Program Files\nodejs\node.exe'*'run' 'dev'") 't3 restarts npm run dev in its folder'
+Assert ($t3.text -like "Set-Location -LiteralPath 'E:\web'; & '$fakeExe'*'run' 'dev'") 't3 restarts npm run dev in its folder'
 Advance 15
 Invoke-HaoTick -State $state -Cfg $cfg | Out-Null
 Assert ($script:sent.Count -eq 2) 'never typed twice'
@@ -207,12 +217,90 @@ Advance 2000
 Invoke-HaoTick -State $prune -Cfg $cfg | Out-Null
 Assert ($prune.terminals.Count -eq 0) 'and pruned after prune_after_seconds'
 
+# ---- 3b. cost control ---------------------------------------------------------
+Write-Host 'cost control'
+$cfg = New-Cfg
+$cs = @{ version = 1; terminals = @{} }
+SetClock 7000000
+Write-ClaudeSession 513 'sid-cost' 'c'
+$script:terms = @((New-Term 'i1' 11 11 $null), (New-Term 'i2' 12 12 $null), (New-Term 'i3' 13 513 @('C:\nope\claude.exe', '--resume')))
+$script:getCalls.Clear()
+Invoke-HaoTick -State $cs -Cfg $cfg | Out-Null
+Assert ($script:getCalls.Count -eq 3) 'first pass inspects every pane'
+Advance 10; $script:getCalls.Clear()
+Invoke-HaoTick -State $cs -Cfg $cfg | Out-Null
+Assert (($script:getCalls -join ',') -eq 'i3') 'next pass only inspects the pane with a saved program'
+
+# A plain dev server starts in idle pane i1. `hc ls` cannot see it, so it is found on the slow cycle.
+$script:terms[0] = New-Term 'i1' 11 611 $npm
+Advance 10
+Invoke-HaoTick -State $cs -Cfg $cfg | Out-Null
+Assert ($null -eq $cs.terminals['i1@1000'].program) 'a new plain program in an idle pane is not seen before idle_check_seconds (documented latency)'
+Advance 21
+Invoke-HaoTick -State $cs -Cfg $cfg | Out-Null
+Assert ($null -ne $cs.terminals['i1@1000'].program) 'and is found once idle_check_seconds has passed'
+
+# A new Claude pane shows up in `hc ls` as an agent, so it is picked up on the very next pass.
+Write-ClaudeSession 712 'sid-new' 'n'
+$script:terms[1] = New-Term 'i2' 12 712 @('C:\nope\claude.exe', '--resume')
+Advance 10
+Invoke-HaoTick -State $cs -Cfg $cfg | Out-Null
+Assert ($cs.terminals['i2@1000'].program.session_id -eq 'sid-new') 'a new agent pane is picked up on the next pass, without waiting'
+
+# A failed per-pane call must not look like a vanished pane.
+$fp = @{ version = 1; terminals = @{} }
+SetClock 7100000
+$script:terms = @((New-Term 'j1' 21 21 $null))
+Invoke-HaoTick -State $fp -Cfg $cfg | Out-Null
+$saved = $script:terms; $script:terms = @()
+Set-HaoBackend -Now $script:clock -Backend @{ ServerRunning = { $true }; ListPanes = { , @([pscustomobject]@{ address = 'j1'; state = 'live'; agent = 'powershell.exe' }) }; GetPane = { param($a) $null }
+    ReadScreen = { param($a) '' }; Send = { param($a, $t) $true }; Keep = { param($a) $true } }
+Advance 2000
+Invoke-HaoTick -State $fp -Cfg $cfg | Out-Null
+Assert ($fp.terminals.Count -eq 1) 'a failed hc get does not get a pane pruned'
+$script:terms = $saved; Set-Fake
+
+Write-Host 'durable, quiet saves'
+$env:HERDR_AO_HOME = Join-Path $work 'home-durable'   # own folder: the backup is deliberately only refreshed every 5 minutes
+$st = @{ version = 1; terminals = @{ 'x@1' = @{ address = 'x'; created_ms = 1; shell_pid = 5; pending = $false; pending_since = $null; idle_since = $null; missing_since = $null; cwd = 'E:\p'
+    program = @{ kind = 'generic'; sig = 's'; since = 100; last_seen = 120; session_id = $null; session_name = $null; long_lived = $true; cwd = 'E:\p'; exe = 'a'; argv = @('a') } } } }
+SetClock 8000000
+Assert (Save-HaoStateIfChanged -State $st -Cfg $cfg) 'first save writes'
+Advance 10
+$st.terminals['x@1'].program.last_seen = 999999
+$st.terminals['x@1'].last_full = 999999
+Assert (-not (Save-HaoStateIfChanged -State $st -Cfg $cfg)) 'volatile bookkeeping (last_seen, last_full) alone does not rewrite the file'
+$st.terminals['x@1'].program.session_id = 'changed'
+Assert (Save-HaoStateIfChanged -State $st -Cfg $cfg) 'a real change (session id) writes'
+Assert (-not (Save-HaoStateIfChanged -State $st -Cfg $cfg)) 'nothing changed: no write'
+Advance 301
+Assert (Save-HaoStateIfChanged -State $st -Cfg $cfg) 'the heartbeat still writes now and then'
+
+Save-HaoState $st; Save-HaoState $st     # second save creates state.json.bak
+$p = Get-HaoStatePath
+Set-Content -LiteralPath $p -Value '' -NoNewline
+Assert ((Get-HaoState).terminals.ContainsKey('x@1')) 'an EMPTY state.json (power cut after rename) falls back to the backup'
+[IO.File]::WriteAllText($p, '{ "version": 1, "terminals": { "x@1": { "addr')
+Assert ((Get-HaoState).terminals.ContainsKey('x@1')) 'a TRUNCATED state.json falls back to the backup'
+Assert (-not (Test-Path ($p + '.tmp'))) 'no temp file is left behind'
+
+$env:HERDR_AO_HOME = Join-Path $work 'home'
+Write-Host 'state written by the previous version'
+$old = @{ version = 1; terminals = @{ 'o1@1000' = @{ address = 'o1'; created_ms = 1000; shell_pid = 1; shell_seen_at = 1; cwd = 'E:\web'; idle_since = $null; pending = $false; pending_since = $null; missing_since = $null
+    program = @{ kind = 'generic'; exe = $fakeExe; argv = $npm; cwd = 'E:\web'; sig = 'x'; since = 1000; last_seen = 1100; session_id = $null; session_name = $null } } } }
+SetClock 9000000; $script:sent.Clear()
+$script:terms = @((New-Term 'o1' 2 2 $null 'E:\web'))      # new shell: the old state has no long_lived / last_full
+Invoke-HaoTick -State $old -Cfg $cfg | Out-Null
+Advance 6
+Invoke-HaoTick -State $old -Cfg $cfg | Out-Null
+Assert ($script:sent.Count -eq 1) 'an old-format state.json (no long_lived, no last_full) still restores'
+
 # ---- 4. config ----------------------------------------------------------------
 Write-Host 'config'
 $def = ConvertTo-HaoHashtable ((Get-Content (Join-Path $root 'config.default.json') -Raw) | ConvertFrom-Json)
 $merged = Merge-HaoConfig -Base (Get-HaoDefaultConfig) -Over $def
 Assert (($merged.generic.allow.Count) -eq (Get-HaoDefaultConfig).generic.allow.Count) 'config.default.json matches the built-in defaults'
-Assert ($merged.interval_seconds -eq 15 -and $merged.claude.enabled) 'config.default.json is valid'
+Assert ($merged.interval_seconds -eq 10 -and $merged.idle_check_seconds -eq 30 -and $merged.save_heartbeat_seconds -eq 300 -and $merged.claude.enabled) 'config.default.json is valid and has the new keys'
 
 Remove-Item -Recurse -Force $work -ErrorAction SilentlyContinue
 Write-Host ''
