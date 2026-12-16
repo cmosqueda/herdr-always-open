@@ -1,0 +1,74 @@
+{
+    "hc_path":  "",
+    "on_unknown_session":  "picker",
+    "herdr_app_path":  "",
+    "stagger_ms":  1500,
+    "ensure_keep":  false,
+    "ready_timeout_seconds":  25,
+    "settle_seconds":  5,
+    "interval_seconds":  15,
+    "exclude_addresses":  [
+
+                          ],
+    "codex":  {
+                  "home":  "",
+                  "keep_flags":  [
+                                     "--dangerously-bypass-approvals-and-sandbox",
+                                     "--dangerously-bypass-hook-trust",
+                                     "--search",
+                                     "--full-auto"
+                                 ],
+                  "keep_value_flags":  [
+                                           "-m",
+                                           "--model",
+                                           "-s",
+                                           "--sandbox",
+                                           "-a",
+                                           "--ask-for-approval",
+                                           "-p",
+                                           "--profile",
+                                           "-c",
+                                           "--config"
+                                       ],
+                  "enabled":  true
+              },
+    "revive_give_up_seconds":  600,
+    "clear_grace_seconds":  45,
+    "claude":  {
+                   "config_dir":  "",
+                   "keep_flags":  [
+                                      "--dangerously-skip-permissions",
+                                      "--allow-dangerously-skip-permissions",
+                                      "--chrome",
+                                      "--ide",
+                                      "--verbose"
+                                  ],
+                   "keep_value_flags":  [
+                                            "--model",
+                                            "--permission-mode",
+                                            "--effort",
+                                            "--agent"
+                                        ],
+                   "enabled":  true
+               },
+    "generic":  {
+                    "min_uptime_seconds":  20,
+                    "deny":  [
+                                 "(?i)\\b(migrate|db:seed|seed|fresh|drop|reset|rm|del|delete|remove|publish|deploy|push|install|uninstall|format|wipe|truncate)\\b"
+                             ],
+                    "allow":  [
+                                  "npm-cli\\.js\"?\\s+(run(-script)?\\s+)?(dev|start|serve|watch|preview|storybook)\\b",
+                                  "\\bpnpm(\\.cjs|\\.exe)?\"?\\s+(run\\s+)?(dev|start|serve|watch)\\b",
+                                  "\\byarn(\\.js|\\.cjs)?\"?\\s+(run\\s+)?(dev|start|serve|watch)\\b",
+                                  "\\bbun(\\.exe)?\"?\\s+(run\\s+)?(dev|start)\\b",
+                                  "artisan\"?\\s+(serve|queue:work|queue:listen|horizon|reverb:start|schedule:work|pail)\\b",
+                                  "\\bvite(\\.js|\\.cmd)?\"?(\\s+(dev|serve|preview))?(\\s+--\\S+)*\\s*$",
+                                  "\\bcomposer(\\.phar)?\"?\\s+(run(-script)?\\s+)?dev\\b",
+                                  "flutter_tools\\.snapshot\"?\\s+run\\b",
+                                  "\\btail(\\.exe)?\\s+-[fF]\\b"
+                              ],
+                    "enabled":  true
+                },
+    "start_app":  false,
+    "prune_after_seconds":  1800
+}

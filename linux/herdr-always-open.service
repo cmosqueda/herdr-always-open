@@ -1,0 +1,15 @@
+# systemd user unit for herdr-always-open. install.sh fills in the two @...@ values.
+[Unit]
+Description=herdr-always-open: restart Herdr pane programs after a reboot
+After=default.target
+
+[Service]
+Type=simple
+ExecStart="@PYTHON@" "@SCRIPT@" run
+Restart=always
+RestartSec=5
+# If anything the daemon runs ever spawns herdr-core, stopping this service must not take the panes with it.
+KillMode=process
+
+[Install]
+WantedBy=default.target

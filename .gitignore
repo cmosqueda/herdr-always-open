@@ -1,0 +1,10 @@
+# Your saved panes, logs and personal config live in %APPDATA%\herdr-always-open, outside this repo.
+# Never commit them: state.json holds the command lines of your programs.
+state.json
+state.json.*
+log.txt*
+config.json
+*.bak
+*.tmp
+__pycache__/
+*.pyc

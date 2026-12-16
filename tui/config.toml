@@ -1,0 +1,22 @@
+# herdr-always-open: settings for the Herdr terminal UI (the `herdr` binary).
+#
+# Copy these tables into your config.toml (or run tui/install-tui.ps1, which merges them):
+#   Linux / macOS : ~/.config/herdr/config.toml
+#   Windows       : %APPDATA%\herdr\config.toml
+#   override      : HERDR_CONFIG_PATH
+# `herdr --default-config` prints every default. Restart the server after editing.
+
+[session]
+# Resume supported AI agents (Claude Code, Codex, OpenCode, Copilot, Cursor, ...) into their
+# own conversation when the session is restored. Default is already true; kept explicit here.
+# It needs the agent hook: run `herdr integration install <agent>` once per agent.
+resume_agents_on_restore = true
+
+# Milliseconds between automatic agent restores after a server restart. The default (100)
+# starts many agents almost at once; 500 is gentler when you keep 10 or more open.
+startup_per_agent_delay_ms = 500
+
+[experimental]
+# Also save each pane's scrollback to session-history.json and replay it on restore
+# (only when it matches the saved layout).
+pane_history = true

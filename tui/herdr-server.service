@@ -1,0 +1,21 @@
+# systemd user unit: start the Herdr TUI server at boot (Linux).
+# Untested by the author; written from the Herdr 0.9.5 docs (`herdr server` runs the headless server).
+#
+#   mkdir -p ~/.config/systemd/user && cp tui/herdr-server.service ~/.config/systemd/user/
+#   systemctl --user daemon-reload
+#   systemctl --user enable --now herdr-server
+#   loginctl enable-linger "$USER"      # start at boot, before you log in
+#
+# Edit ExecStart if `herdr` is not in ~/.local/bin (check with: command -v herdr).
+
+[Unit]
+Description=Herdr server (headless)
+After=default.target
+
+[Service]
+ExecStart=%h/.local/bin/herdr server
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=default.target

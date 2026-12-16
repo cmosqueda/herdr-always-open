@@ -1,0 +1,74 @@
+{
+  "interval_seconds": 15,
+  "settle_seconds": 5,
+  "ready_timeout_seconds": 25,
+  "clear_grace_seconds": 45,
+  "revive_give_up_seconds": 600,
+  "prune_after_seconds": 1800,
+  "stagger_ms": 1500,
+  "on_unknown_session": "picker",
+  "hc_path": "",
+  "ensure_keep": false,
+  "exclude_addresses": [],
+  "claude": {
+    "enabled": true,
+    "config_dir": "",
+    "keep_flags": [
+      "--dangerously-skip-permissions",
+      "--allow-dangerously-skip-permissions",
+      "--chrome",
+      "--ide",
+      "--verbose"
+    ],
+    "keep_value_flags": [
+      "--model",
+      "--permission-mode",
+      "--effort",
+      "--agent"
+    ]
+  },
+  "codex": {
+    "enabled": true,
+    "home": "",
+    "keep_flags": [
+      "--dangerously-bypass-approvals-and-sandbox",
+      "--dangerously-bypass-hook-trust",
+      "--search",
+      "--full-auto"
+    ],
+    "keep_value_flags": [
+      "-m",
+      "--model",
+      "-s",
+      "--sandbox",
+      "-a",
+      "--ask-for-approval",
+      "-p",
+      "--profile",
+      "-c",
+      "--config"
+    ]
+  },
+  "generic": {
+    "enabled": true,
+    "min_uptime_seconds": 20,
+    "allow": [
+      "\\bnpm(-cli\\.js)?\\s+(run(-script)?\\s+)?(dev|start|serve|watch|preview|storybook)\\b",
+      "\\bpnpm(\\.cjs|\\.js)?\\s+(run\\s+)?(dev|start|serve|watch)\\b",
+      "\\byarn(\\.js|\\.cjs)?\\s+(run\\s+)?(dev|start|serve|watch)\\b",
+      "\\bbun\\s+(run\\s+)?(dev|start)\\b",
+      "artisan\\s+(serve|queue:work|queue:listen|horizon|reverb:start|schedule:work|pail)\\b",
+      "\\bvite(\\.js)?(\\s+(dev|serve|preview))?(\\s+--\\S+)*\\s*$",
+      "\\bcomposer(\\.phar)?\\s+(run(-script)?\\s+)?dev\\b",
+      "flutter_tools\\.snapshot\\s+run\\b|\\bflutter\\s+run\\b",
+      "manage\\.py\\s+runserver\\b",
+      "\\buvicorn\\b",
+      "\\bflask\\s+(--app\\s+\\S+\\s+)?run\\b",
+      "\\bcargo\\s+watch\\b",
+      "\\btail\\s+-[fF]\\b"
+    ],
+    "deny": [
+      "(?i)\\b(migrate|db:seed|seed|fresh|drop|reset|rm|del|delete|remove|publish|deploy|push|install|uninstall|format|wipe|truncate)\\b"
+    ]
+  }
+}

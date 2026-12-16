@@ -1,0 +1,8 @@
+# Keep Linux files LF even when checked out on Windows (CRLF breaks bash and systemd).
+*.sh text eol=lf
+*.py text eol=lf
+*.service text eol=lf
+*.json text eol=lf
+linux/** text eol=lf
+*.ps1 text eol=crlf
+*.psm1 text eol=crlf
