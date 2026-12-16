@@ -170,7 +170,7 @@ Run the tests yourself: `powershell -NoProfile -File tests\Run-Tests.ps1`
 
 ### What it costs
 
-Measured on the author's machine (34 panes, 4 of them running Claude): the daemon uses about 1.2% of one core and 86 MB; the `hc` helper calls add about 1.3% of one core (a lower bound, because very short processes can be missed by sampling), so about 2.5% of one core in total, roughly 0.3% of an 8-core CPU. Before this change the same setup measured roughly 7-8% of one core, because every pane was inspected and the file rewritten every 15 s. `state.json` is no longer rewritten while nothing changes (one write per 5 minutes instead of every pass).
+Measured on the author's machine (34 panes, 4 of them running Claude): the daemon uses about 1.2% of one core and about 67 MB of private memory (a bare idle Windows PowerShell 5.1 already uses 56 MB; the "working set" that Task Manager shows swings between about 50 and 140 MB because Windows trims idle processes, so look at private memory); the `hc` helper calls add about 1.3% of one core (a lower bound, because very short processes can be missed by sampling), so about 2.5% of one core in total, roughly 0.3% of an 8-core CPU. Before this change the same setup measured roughly 7-8% of one core, because every pane was inspected and the file rewritten every 15 s. `state.json` is no longer rewritten while nothing changes (one write per 5 minutes instead of every pass).
 
 ## Uninstall
 
