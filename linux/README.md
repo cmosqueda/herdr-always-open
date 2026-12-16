@@ -27,7 +27,7 @@ How it works in four lines: a daemon asks herdr-core (`hc ls`, then `hc get`) wh
 Requirements: Linux with Python 3.8+, the Herdr app / herdr-core (`hc`) installed. No root.
 
 ```bash
-git clone https://github.com/cmosqueda/herdr-always-open
+git clone https://github.com/rocketpuncher1000/herdr-always-open
 cd herdr-always-open/linux
 ./install.sh
 ```

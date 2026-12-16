@@ -62,7 +62,7 @@ Not restored: what was on screen, unsaved in-memory state of a program, or a pro
 Requirements: Windows 10/11, Windows PowerShell 5.1 or newer (already there), the Herdr desktop app (it ships `hc.exe`). No admin rights.
 
 ```powershell
-git clone https://github.com/cmosqueda/herdr-always-open
+git clone https://github.com/rocketpuncher1000/herdr-always-open
 cd herdr-always-open
 powershell -ExecutionPolicy Bypass -File scripts\install.ps1
 ```
