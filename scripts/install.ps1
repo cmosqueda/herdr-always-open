@@ -77,12 +77,15 @@ if ($StartApp -and (Test-Path -LiteralPath $cfgFile) -and -not $DryRun) {
 
 # 3. start at logon
 $psArgs = "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$script`" run"
+# Windows Terminal, the default console on Windows 11, ignores -WindowStyle Hidden and shows a window.
+# A headless conhost gives the daemon a console with no window at all.
+$launchArgs = "--headless powershell.exe $psArgs"
 $who = "$env:USERDOMAIN\$env:USERNAME"
 Step "register logon task '$TaskName' for $who"
 $registered = $false
 if (-not $DryRun) {
     try {
-        $action = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument $psArgs
+        $action = New-ScheduledTaskAction -Execute 'conhost.exe' -Argument $launchArgs
         $trigger = New-ScheduledTaskTrigger -AtLogOn -User $who
         $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable `
             -ExecutionTimeLimit ([TimeSpan]::Zero) -RestartCount 99 -RestartInterval (New-TimeSpan -Minutes 1) -MultipleInstances IgnoreNew
@@ -93,7 +96,7 @@ if (-not $DryRun) {
     } catch {
         Write-Warning "Task Scheduler refused ($($_.Exception.Message)). Using the per-user Run key instead."
         $run = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
-        Set-ItemProperty -Path $run -Name $TaskName -Value "powershell.exe $psArgs"
+        Set-ItemProperty -Path $run -Name $TaskName -Value "conhost.exe $launchArgs"
     }
 }
 
@@ -101,7 +104,7 @@ if (-not $DryRun) {
 if (-not $NoStart -and -not $DryRun) {
     Step 'start the daemon now'
     if ($registered) { Start-ScheduledTask -TaskName $TaskName }
-    else { Start-Process -FilePath 'powershell.exe' -ArgumentList $psArgs -WindowStyle Hidden }
+    else { Start-Process -FilePath 'conhost.exe' -ArgumentList $launchArgs }
 }
 
 Write-Host ''
